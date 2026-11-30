@@ -24,3 +24,15 @@ jobs:
       # Ratchet up as tests grow; never down. Corpus tests are ignored here
       # and run nightly, so this measures the unit and fixture-free tests.
       coverage-floor: 96
+
+  # The palette is generated from atari800's colour model; a hand edit would
+  # drift from the model the file claims to reproduce. Carried from
+  # emu198x/emu198x's CI with the generator.
+  generated:
+    name: Generated palette
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the committed GTIA palette matches its generator
+        run: python3 tools/gtia-palette.py --check
