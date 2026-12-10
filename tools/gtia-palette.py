@@ -7,8 +7,7 @@ luminances, but GTIA mode 9 shows all sixteen, so the emulator needs a
 256-entry table rather than the 128-entry TIA-style one.
 
 The values come from atari800's generators (`src/colours_ntsc.c` and
-`src/colours_pal.c`, vendored in the umbrella tree at
-`emulators/atari/atari800/`) at its "Standard" preset: hue 0, saturation 0,
+`src/colours_pal.c`) at its "Standard" preset: hue 0, saturation 0,
 contrast 0, brightness 0, CRT gamma 2.35, black level 16, white level 235,
 GTIA colour delay 26.8 degrees (NTSC, matched to the colour names in the GTIA
 datasheet) and 23.2 degrees (PAL). Both models take the luminance ladder
