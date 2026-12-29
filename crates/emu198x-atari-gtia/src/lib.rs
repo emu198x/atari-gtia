@@ -751,12 +751,23 @@ impl Gtia {
     /// Set the live ANTIC display gate without replacing already fetched pixels.
     pub fn set_playfield_window(&mut self, width: u16, mode: AnticMode) {
         self.sl_mode = mode;
+        self.sl_pf_span = self.playfield_span(width);
+    }
+
+    /// Whether [`Self::set_playfield_window`] with these values would change
+    /// anything.
+    #[must_use]
+    pub fn has_playfield_window(&self, width: u16, mode: AnticMode) -> bool {
+        self.sl_mode == mode && self.sl_pf_span == self.playfield_span(width)
+    }
+
+    fn playfield_span(&self, width: u16) -> (usize, usize) {
         let (start, end) = playfield_display_cc(width);
         let first = self.fb_first_half_clock;
-        self.sl_pf_span = (
+        (
             usize::from((start * 2).saturating_sub(first)).min(self.sl_line_buf.len()),
             usize::from((end * 2).saturating_sub(first)).min(self.sl_line_buf.len()),
-        );
+        )
     }
 
     /// Accept a fetched pixel group ahead of the beam at its physical position.
@@ -789,79 +800,145 @@ impl Gtia {
             return;
         }
 
-        // Hi-res 1.5-colour modes (2, 3, and F): the playfield background is
-        // COLPF2 and lit pixels take COLPF2's hue with COLPF1's luminance.
-        // Anything outside the playfield is COLBK border.
-
         while self.sl_x < end {
-            let x = self.sl_x;
-            if self.sl_vblank_line && !(self.sl_pf_span.0..self.sl_pf_span.1).contains(&x) {
-                self.sl_x += 1;
-                continue;
+            if !self.composite_run(end) {
+                self.composite_pixel();
             }
-            let mut pf_col_idx = if (self.sl_pf_span.0..self.sl_pf_span.1).contains(&x) {
-                self.sl_line_buf[x]
-            } else {
-                0
-            };
-
-            // Players/missiles at this pixel's beam colour-clock, from the
-            // propagated sprite registers. Mid-line HPOS/GRAFP writes enter
-            // the shifter only after their register delay has elapsed.
-            let cc = (self.fb_first_half_clock + x as u16) / 2;
-            let pm_bits = self.pm_bits_at_cc(cc);
-
-            let hires = self.sl_mode.is_hires() && !self.hires_disabled;
-            if self.sl_mode.is_hires()
-                && self.hires_disabled
-                && x >= self.sl_pf_span.0
-                && x < self.sl_pf_span.1
-            {
-                pf_col_idx = self.an_at(cc) + 1;
-            }
-            let colour = match (self.prior >> 6) & 0x03 {
-                0 => {
-                    let in_pf = x >= self.sl_pf_span.0 && x < self.sl_pf_span.1;
-                    let hires_pixel = hires && in_pf;
-                    // PF2C is independent of PF2 priority: it is asserted if
-                    // either serialized bit in this colour clock is lit.
-                    let collision_field = if hires_pixel {
-                        if self.an_at(cc) != 0 { 3 } else { 0 }
-                    } else {
-                        pf_col_idx
-                    };
-                    if pm_bits != 0 {
-                        self.record_collisions(pm_bits, collision_field);
-                    }
-
-                    let playfield_colour = if hires_pixel {
-                        Some(self.colpf[2])
-                    } else if pf_col_idx != 0 {
-                        Some(self.playfield_register(pf_col_idx))
-                    } else {
-                        None
-                    };
-                    let priority_field = if hires_pixel { 3 } else { pf_col_idx };
-                    let colour = self
-                        .priority_colour(pm_bits, priority_field, playfield_colour)
-                        .unwrap_or(self.colbk);
-                    // The hires bit bypasses priority, replacing luminance
-                    // even when a player, missile or black conflict wins.
-                    // Altirra RenderMode8 performs this after palette lookup.
-                    if hires_pixel && pf_col_idx != 0 {
-                        (colour & 0xf0) | (self.colpf[1] & 0x0f)
-                    } else {
-                        colour
-                    }
-                }
-                gtia_mode => self.gtia_mode_colour(gtia_mode, cc, pm_bits),
-            };
-
-            if self.sl_visible {
-                self.framebuffer[self.sl_fb_offset + x] = self.colour_to_argb32(colour);
-            }
-            self.sl_x += 1;
         }
+    }
+
+    /// Composite the pixel at the cursor.
+    ///
+    /// Hi-res 1.5-colour modes (2, 3, and F): the playfield background is
+    /// COLPF2 and lit pixels take COLPF2's hue with COLPF1's luminance.
+    /// Anything outside the playfield is COLBK border.
+    fn composite_pixel(&mut self) {
+        let x = self.sl_x;
+        if self.sl_vblank_line && !(self.sl_pf_span.0..self.sl_pf_span.1).contains(&x) {
+            self.sl_x += 1;
+            return;
+        }
+        let mut pf_col_idx = if (self.sl_pf_span.0..self.sl_pf_span.1).contains(&x) {
+            self.sl_line_buf[x]
+        } else {
+            0
+        };
+
+        // Players/missiles at this pixel's beam colour-clock, from the
+        // propagated sprite registers. Mid-line HPOS/GRAFP writes enter
+        // the shifter only after their register delay has elapsed.
+        let cc = (self.fb_first_half_clock + x as u16) / 2;
+        let pm_bits = self.pm_bits_at_cc(cc);
+
+        let hires = self.sl_mode.is_hires() && !self.hires_disabled;
+        if self.sl_mode.is_hires()
+            && self.hires_disabled
+            && x >= self.sl_pf_span.0
+            && x < self.sl_pf_span.1
+        {
+            pf_col_idx = self.an_at(cc) + 1;
+        }
+        let colour = match (self.prior >> 6) & 0x03 {
+            0 => {
+                let in_pf = x >= self.sl_pf_span.0 && x < self.sl_pf_span.1;
+                let hires_pixel = hires && in_pf;
+                // PF2C is independent of PF2 priority: it is asserted if
+                // either serialized bit in this colour clock is lit.
+                let collision_field = if hires_pixel {
+                    if self.an_at(cc) != 0 { 3 } else { 0 }
+                } else {
+                    pf_col_idx
+                };
+                if pm_bits != 0 {
+                    self.record_collisions(pm_bits, collision_field);
+                }
+
+                let playfield_colour = if hires_pixel {
+                    Some(self.colpf[2])
+                } else if pf_col_idx != 0 {
+                    Some(self.playfield_register(pf_col_idx))
+                } else {
+                    None
+                };
+                let priority_field = if hires_pixel { 3 } else { pf_col_idx };
+                let colour = self
+                    .priority_colour(pm_bits, priority_field, playfield_colour)
+                    .unwrap_or(self.colbk);
+                // The hires bit bypasses priority, replacing luminance
+                // even when a player, missile or black conflict wins.
+                // Altirra RenderMode8 performs this after palette lookup.
+                if hires_pixel && pf_col_idx != 0 {
+                    (colour & 0xf0) | (self.colpf[1] & 0x0f)
+                } else {
+                    colour
+                }
+            }
+            gtia_mode => self.gtia_mode_colour(gtia_mode, cc, pm_bits),
+        };
+
+        if self.sl_visible {
+            self.framebuffer[self.sl_fb_offset + x] = self.colour_to_argb32(colour);
+        }
+        self.sl_x += 1;
+    }
+
+    /// Draw the pixels up to `end` that no object can touch, or none. Without
+    /// objects or a GTIA mode, the playfield index alone gives the colour.
+    fn composite_run(&mut self, end: usize) -> bool {
+        let start = self.sl_x;
+        let first = usize::from(self.fb_first_half_clock);
+        // Whole colour clocks only, and none the shifters have already passed.
+        if !(first + start).is_multiple_of(2)
+            || self.prior & 0xc0 != 0
+            || self.sl_vblank_line
+            || (self.sl_mode.is_hires() && self.hires_disabled)
+        {
+            return false;
+        }
+        let from = ((first + start) / 2) as u16;
+        self.advance_sprites_to(from);
+        if self.sprite_next_cc != from {
+            return false;
+        }
+        let quiet = self.quiet_clocks(((first + end) / 2) as u16);
+        if quiet == 0 {
+            return false;
+        }
+        self.skip_quiet_clocks(quiet);
+        let end = start + 2 * usize::from(quiet);
+        self.sl_x = end;
+        if !self.sl_visible {
+            return true;
+        }
+
+        let border = self.colour_to_argb32(self.colbk);
+        let colours = if self.sl_mode.is_hires() {
+            let lit = (self.colpf[2] & 0xf0) | (self.colpf[1] & 0x0f);
+            [self.colpf[2], lit, lit, lit, lit]
+        } else {
+            let [pf0, pf1, pf2, pf3] = self.colpf;
+            [self.colbk, pf0, pf1, pf2, pf3]
+        }
+        .map(|colour| self.colour_to_argb32(colour));
+        let row = &mut self.framebuffer[self.sl_fb_offset..];
+        let (pf_start, pf_end) = (
+            self.sl_pf_span.0.clamp(start, end),
+            self.sl_pf_span.1.clamp(start, end),
+        );
+        if pf_start >= pf_end {
+            row[start..end].fill(border);
+            return true;
+        }
+        row[start..pf_start].fill(border);
+        row[pf_end..end].fill(border);
+        for (pixel, &index) in row[pf_start..pf_end]
+            .iter_mut()
+            .zip(&self.sl_line_buf[pf_start..pf_end])
+        {
+            // ANTIC only sends the background and four playfields.
+            *pixel = colours[usize::from(index).min(4)];
+        }
+        true
     }
 
     /// The colour at colour clock `cc` in GTIA mode 9, 10 or 11 (`gtia_mode`
@@ -967,67 +1044,117 @@ impl Gtia {
         self.sprite_output
     }
 
-    /// Advance the hardware shift registers once per colour clock. Output is
+    /// Bring the shift registers to colour clock `end`.
+    fn advance_sprites_to(&mut self, end: u16) {
+        while self.sprite_next_cc < end {
+            let quiet = self.quiet_clocks(end);
+            if quiet > 0 {
+                self.skip_quiet_clocks(quiet);
+            } else {
+                self.clock_sprites();
+            }
+        }
+    }
+
+    /// Advance the hardware shift registers by one colour clock. Output is
     /// sampled before the divider advances. Altirra SpriteState::Advance and
     /// GenerateSpriteImages provide the reference for phase-preserving size
     /// changes and retriggers; no image cache or host pixel coordinates enter it.
-    fn advance_sprites_to(&mut self, end: u16) {
-        while self.sprite_next_cc < end {
-            let cc = self.sprite_next_cc;
-            // ANTIC calls BeginScanline at cycle 16; Altirra GTIA Sync(-1)
-            // flushes through X*2+2 before sampling PRIOR for hires admission.
-            // Writes arriving at clock 34 follow that sample. Switching a
-            // GTIA mode off later cannot restore hires until the next line.
-            if cc == 34 {
-                self.hires_disabled = self.hires_prior & 0xc0 != 0;
-            }
-            let mut pending = 0;
-            while pending < self.register_writes.len() {
-                let (delay, register, value) = self.register_writes[pending];
-                if delay == 0 {
-                    self.register_writes.remove(pending);
-                    self.apply_delayed_register(register, value);
-                } else {
-                    self.register_writes[pending].0 -= 1;
-                    pending += 1;
-                }
-            }
-            self.sprite_output = 0;
-            for i in 0..8 {
-                let position = self.sprite_position[i];
-                let pattern = self.sprite_pattern[i];
-                let size = self.sprite_size[i];
-                let mask = 1 << i;
-                let shift = &mut self.sprite_shift[i];
-                let phase = &mut self.sprite_phase[i];
-                if cc == u16::from(position) {
-                    if *phase != 0 {
-                        *shift <<= 1;
-                        *phase = 0;
-                    }
-                    *shift |= pattern;
-                }
-                if *shift & 0x80 != 0 {
-                    self.sprite_output |= mask;
-                }
-                *phase = match size {
-                    0 => 0,
-                    1 => (*phase ^ 1) & 1,
-                    2 => {
-                        if matches!(*phase, 1 | 2) {
-                            2
-                        } else {
-                            0
-                        }
-                    }
-                    _ => phase.wrapping_add(1) & 3,
-                };
-                if *phase == 0 {
-                    *shift <<= 1;
-                }
-            }
-            self.sprite_next_cc += 1;
+    fn clock_sprites(&mut self) {
+        let cc = self.sprite_next_cc;
+        // ANTIC calls BeginScanline at cycle 16; Altirra GTIA Sync(-1)
+        // flushes through X*2+2 before sampling PRIOR for hires admission.
+        // Writes arriving at clock 34 follow that sample. Switching a
+        // GTIA mode off later cannot restore hires until the next line.
+        if cc == 34 {
+            self.hires_disabled = self.hires_prior & 0xc0 != 0;
         }
+        let mut pending = 0;
+        while pending < self.register_writes.len() {
+            let (delay, register, value) = self.register_writes[pending];
+            if delay == 0 {
+                self.register_writes.remove(pending);
+                self.apply_delayed_register(register, value);
+            } else {
+                self.register_writes[pending].0 -= 1;
+                pending += 1;
+            }
+        }
+        self.sprite_output = 0;
+        for i in 0..8 {
+            let position = self.sprite_position[i];
+            let pattern = self.sprite_pattern[i];
+            let size = self.sprite_size[i];
+            let mask = 1 << i;
+            let shift = &mut self.sprite_shift[i];
+            let phase = &mut self.sprite_phase[i];
+            if cc == u16::from(position) {
+                if *phase != 0 {
+                    *shift <<= 1;
+                    *phase = 0;
+                }
+                *shift |= pattern;
+            }
+            if *shift & 0x80 != 0 {
+                self.sprite_output |= mask;
+            }
+            *phase = match size {
+                0 => 0,
+                1 => (*phase ^ 1) & 1,
+                2 => {
+                    if matches!(*phase, 1 | 2) {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                _ => phase.wrapping_add(1) & 3,
+            };
+            if *phase == 0 {
+                *shift <<= 1;
+            }
+        }
+        self.sprite_next_cc += 1;
+    }
+
+    /// How many colour clocks before `end` can pass with nothing in the
+    /// shifters, no object about to start and no register change on its way.
+    fn quiet_clocks(&self, end: u16) -> u16 {
+        let from = self.sprite_next_cc;
+        if !self.register_writes.is_empty() || u64::from_ne_bytes(self.sprite_shift) != 0 {
+            return 0;
+        }
+        let mut stop = end;
+        // Clock 34 latches hires admission.
+        if from <= 34 {
+            stop = stop.min(34);
+        }
+        for position in self.sprite_position.map(u16::from) {
+            if position >= from {
+                stop = stop.min(position);
+            }
+        }
+        stop.saturating_sub(from)
+    }
+
+    /// Pass `clocks` that [`Self::quiet_clocks`] allows. Only the dividers move.
+    fn skip_quiet_clocks(&mut self, clocks: u16) {
+        for (phase, size) in self.sprite_phase.iter_mut().zip(self.sprite_size) {
+            *phase = match size {
+                0 => 0,
+                1 => (*phase ^ clocks as u8) & 1,
+                2 => {
+                    if matches!(*phase, 1 | 2) {
+                        2
+                    } else {
+                        0
+                    }
+                }
+                _ => phase.wrapping_add(clocks as u8) & 3,
+            };
+        }
+        self.sprite_output = 0;
+        self.sprite_next_cc += clocks;
     }
 
     fn apply_delayed_register(&mut self, register: u8, value: u8) {
@@ -2889,6 +3016,128 @@ mod tests {
                     .all(|&px| px == want),
                 "PRIOR ${prior:02X}: blank line should be ${colour:02X} across"
             );
+        }
+    }
+
+    /// Drawing in runs must match drawing each pixel and clocking the shifters
+    /// one colour clock at a time, whatever the registers do.
+    #[test]
+    fn runs_match_single_pixels() {
+        let mut seed = 0x0198_5EED_u64;
+        let mut rng = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
+        };
+        let modes = [
+            AnticMode::Blank,
+            AnticMode::Mode2,
+            AnticMode::Mode4,
+            AnticMode::ModeE,
+            AnticMode::ModeF,
+        ];
+        for region in [GtiaRegion::Ntsc, GtiaRegion::Pal] {
+            let (mut runs, mut single) = (Gtia::new(region), Gtia::new(region));
+            for line in 0..6000_u32 {
+                let row = (line % 262) as u16;
+                runs.begin_scanline(row);
+                single.begin_scanline(row);
+                let mode = modes[rng(5) as usize];
+                let width = [128, 160, 192][rng(3) as usize];
+                let top = if mode.is_hires() { 2 } else { 5 };
+                let pixels: Vec<u8> = (0..384).map(|_| rng(top) as u8).collect();
+                let open = rng(4) == 0;
+                let mut cc = 0;
+                while cc < 227 {
+                    match rng(6) {
+                        // Objects are often absent, so runs get long.
+                        0 => {
+                            let (register, value) = (rng(0x1f) as u8, rng(256) as u8);
+                            let value = if register == 0x1b && rng(3) != 0 {
+                                value & 0x3f
+                            } else if (0x0d..=0x11).contains(&register) && rng(2) == 0 {
+                                0
+                            } else {
+                                value
+                            };
+                            runs.write_from_cpu(register, value);
+                            single.write_from_cpu(register, value);
+                        }
+                        1 => {
+                            for gtia in [&mut runs, &mut single] {
+                                gtia.set_playfield(&pixels, width, mode);
+                                gtia.set_vertical_blank(row >= 240 && !open);
+                            }
+                        }
+                        2 => {
+                            let (player, byte) = (rng(4) as usize, rng(256) as u8);
+                            runs.accept_player_dma(player, byte, open);
+                            single.accept_player_dma(player, byte, open);
+                        }
+                        3 => {
+                            assert_eq!(
+                                runs.has_playfield_window(width, mode),
+                                {
+                                    let before = (single.sl_mode, single.sl_pf_span);
+                                    single.set_playfield_window(width, mode);
+                                    before == (single.sl_mode, single.sl_pf_span)
+                                },
+                                "line {line}"
+                            );
+                            runs.set_playfield_window(width, mode);
+                        }
+                        _ => {}
+                    }
+                    cc = (cc + 1 + rng(90) as u16).min(227);
+                    if rng(4) == 0 && !runs.sl_blanked {
+                        // Stop halfway through a colour clock.
+                        let odd = (runs.sl_x + 1 + 2 * rng(20) as usize) | 1;
+                        runs.composite_playfield(odd);
+                        while single.sl_x < odd.min(single.fb_width as usize) {
+                            single.composite_pixel();
+                        }
+                        cc = cc.max(runs.sprite_next_cc);
+                    }
+                    runs.composite_to_beam(cc);
+                    let target = usize::from((cc * 2).saturating_sub(single.fb_first_half_clock))
+                        .min(single.fb_width as usize);
+                    if single.sl_blanked {
+                        single.sl_x = target;
+                    }
+                    while single.sl_x < target {
+                        single.composite_pixel();
+                    }
+                    while single.sprite_next_cc < cc {
+                        single.clock_sprites();
+                    }
+                    assert!(
+                        runs.save_line_state() == single.save_line_state(),
+                        "line {line}, clock {cc}"
+                    );
+                }
+                runs.finish_scanline();
+                single.finish_scanline();
+            }
+            assert!(
+                postcard::to_allocvec(&runs).expect("saves")
+                    == postcard::to_allocvec(&single).expect("saves"),
+                "saved states differ"
+            );
+        }
+    }
+
+    impl Gtia {
+        /// Everything a line can change except the finished picture.
+        fn save_line_state(&self) -> impl PartialEq + use<> {
+            let row = self.sl_fb_offset..self.sl_fb_offset + self.fb_width as usize;
+            (
+                self.framebuffer.get(row).map(<[u32]>::to_vec),
+                (self.sl_x, self.sprite_next_cc, self.sprite_output),
+                (self.sprite_shift, self.sprite_phase, self.sprite_pattern),
+                (self.m_pf, self.p_pf, self.m_pl, self.p_pl),
+                (self.hires_disabled, self.register_writes.clone()),
+            )
         }
     }
 }
