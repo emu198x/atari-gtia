@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/atari-gtia/compare/emu198x-atari-gtia-v0.1.3...emu198x-atari-gtia-v0.1.4) - 2026-12-29
+
+### Performance
+
+- draw plain stretches of a line in one go
+
 ## [0.1.3] - 2026-11-30
 
 ### Changed
